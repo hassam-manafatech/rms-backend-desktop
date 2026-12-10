@@ -1,3 +1,4 @@
+# Disabled: Dependabot only reads .github/dependabot.yml. Rename back to re-enable.
 version: 2
 updates:
   - package-ecosystem: "github-actions"

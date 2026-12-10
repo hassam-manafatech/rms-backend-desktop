@@ -1,10 +1,13 @@
 name: tests
 
+# Automatic runs are disabled: this project does not use GitHub Actions.
+# To re-enable, restore the triggers below and remove workflow_dispatch.
 on:
-  push:
-    branches:
-      - main
-  pull_request:
+  workflow_dispatch:
+#  push:
+#    branches:
+#      - main
+#  pull_request:
 
 permissions:
   contents: read
