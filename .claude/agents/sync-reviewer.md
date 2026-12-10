@@ -1,6 +1,6 @@
 ---
 name: sync-reviewer
-description: Reviews changes to the desktop↔cloud sync (outbox, push/pull, UUID keys, stock movements, order numbering, migrations of synced tables) against docs/SYNC-DESIGN.md and .ai/rules/sync.md. Use after writing or changing sync-related code, migrations or tests, or when asked whether a design choice fits the agreed sync model.
+description: Reviews changes to the desktop↔cloud sync (outbox, push/pull, Snowflake IDs, stock movements, order numbering, migrations of synced tables) against docs/SYNC-DESIGN.md and .ai/rules/sync.md. Use after writing or changing sync-related code, migrations or tests, or when asked whether a design choice fits the agreed sync model.
 tools: Read, Grep, Glob, Bash
 ---
 
@@ -13,7 +13,9 @@ You review code and designs for the offline desktop POS in this repository (Lara
 
 ## What to check
 - Business change and its `sync_outbox` row are written in the **same** DB transaction.
-- Synced tables use UUID primary keys (`HasUuids`). No integer IDs in sync payloads or API resources.
+- Device-written synced tables use 53-bit Snowflake `BIGINT` keys (`HasSnowflakeIds`); down-only tables reuse the cloud's `id`. No UUID/ULID or auto-increment for device-written tables. No ID can exceed 2^53 − 1.
+- The ID generator keeps state in the database, uses a logical clock, and is safe across concurrent PHP processes.
+- Cloud-side changes: FK columns referencing Snowflake tables are `BIGINT`; no insert path relies on `AUTO_INCREMENT` for those tables.
 - Business records (orders, lines, payments, refunds, stock movements) are append-only: no updates after final, no deletes.
 - Stock is changed only through movements; nothing writes a quantity directly.
 - Order lines keep price/tax/name snapshots; no recalculation of completed orders.

@@ -15,7 +15,7 @@ I read the whole repository. It is a **fresh Laravel 13 React starter kit plus N
 
 | Finding | Where | Why it matters |
 |---|---|---|
-| No domain models, migrations, API routes or sync code yet. Only `User` + Fortify/passkeys. | `app/Models`, `database/migrations`, `routes/` | Clean slate: every POS table can use UUID keys from day one. Nothing to migrate on the desktop side. |
+| No domain models, migrations, API routes or sync code yet. Only `User` + Fortify/passkeys. | `app/Models`, `database/migrations`, `routes/` | Clean slate: every synced POS table can use Snowflake IDs from day one (§4). Nothing to migrate on the desktop side. |
 | Existing tables (`users`, `jobs`, `passkeys`) use auto-increment `id()`. | `database/migrations/*` | Fine for local-only tables. Desktop `users` will become a pulled copy of cloud staff (see §3). |
 | NativePHP **replaces the DB connection** at runtime with its own SQLite file (`nativephp.sqlite`), turns on WAL and `busy_timeout=5000`, and points the queue tables at it. | `vendor/nativephp/desktop/src/NativeServiceProvider.php` (`rewriteDatabase`) | The outbox, queue jobs and business data share one SQLite file, so "write sale + outbox row in one transaction" is a normal DB transaction. |
 | Queue is `database` driver; NativePHP auto-starts a `default` queue worker. | `config/queue.php`, `config/nativephp.php` (`queue_workers`) | Sync can run as a queued job with no extra infrastructure. |
@@ -23,7 +23,7 @@ I read the whole repository. It is a **fresh Laravel 13 React starter kit plus N
 | The PHP server binds to **`127.0.0.1` only** and is PHP's built-in single-threaded server (`php -S`). | `php.ts` lines ~106, ~510 | The **local hub** (other tills/KDS on the shop LAN) cannot work as-is. It needs a separate LAN-facing server. Needs a spike (§9). |
 | `.env` keys matching `*_SECRET`, `AWS_*` etc. are stripped from builds. | `config/nativephp.php` (`cleanup_env_keys`) | Good, but the device token must not live in `.env` anyway; store it encrypted (Electron `safeStorage`). |
 | `app.timezone` is `UTC`. | `config/app.php` | Keep it. Store all timestamps in UTC; branch timezone comes from the cloud (§10). |
-| Already installed: `brick/money`, `mike42/escpos-php`, `spatie/laravel-activitylog`, `ramsey/uuid`; JS: `zustand`, `zod`. **Not installed:** `laravel/sanctum` (belongs on the cloud, not here). | `composer.json`, `package.json` | No new desktop packages needed for sync. |
+| Already installed: `brick/money`, `mike42/escpos-php`, `spatie/laravel-activitylog`; JS: `zustand`, `zod`. **Not installed:** `laravel/sanctum` (belongs on the cloud, not here). | `composer.json`, `package.json` | No new desktop packages needed for sync (the Snowflake generator is a small in-house class, §4.4). |
 | `ARCHITECTURE.md` records the agreed decisions (NativePHP, SQLite, shared Composer package, Sanctum device tokens). | repo root | This document builds on it and does not change those decisions. |
 
 **The cloud codebase is not in this repo.** Table names below (`orders`, `order_items`, `carts`, `products`, …) are my assumptions. Before implementation we need the real cloud schema for the tables involved (see Open questions, §15).
@@ -88,7 +88,7 @@ These are created on the desktop and are **never edited after they are final**. 
 |---|---|
 | Orders (completed), order lines, order line modifiers | Lines store price, tax and name **snapshots** (§7.2). |
 | Payments | Card payments store only the terminal reference, never card data. |
-| Refunds, voids, cancellations | New records referencing the original order by UUID. |
+| Refunds, voids, cancellations | New records referencing the original order by ID. |
 | Stock movements caused by sales/refunds/wastage on the desktop | |
 | Cash sessions (shift open/close), cash in/out, Z-report totals | |
 | Audit log (activitylog entries for voids, discounts, price overrides, drawer opens) | |
@@ -99,7 +99,7 @@ These are created on the desktop and are **never edited after they are final**. 
 
 | Data | Rule |
 |---|---|
-| **Customers** | Either side can create (UUID made where created, so no clash). Edits: **cloud wins per field**. Desktop edits are sent as a "change request" the cloud applies, then the result comes back down. Possible duplicates (same synthetic phone `+000 555 0100` created on two tills) are merged in the cloud by staff, not automatically. |
+| **Customers** | Either side can create (Snowflake ID made where created, so no clash). Edits: **cloud wins per field**. Desktop edits are sent as a "change request" the cloud applies, then the result comes back down. Possible duplicates (same synthetic phone `+000 555 0100` created on two tills) are merged in the cloud by staff, not automatically. |
 | **Open orders (dine-in tabs, held/parked orders)** | **Single owner.** An open order belongs to one device (or to the cloud). Only the owner can add lines, take payment or close it. Others see a read-only copy. Moving it needs a "transfer ownership" call, which needs both sides online. See §5.2. |
 | **Kitchen tickets** | Created on the hub from local orders. Remote orders (cloud web, online ordering) come down so the kitchen sees them. KDS status changes (preparing/ready/served) are local and uploaded as events for reporting. |
 
@@ -115,51 +115,87 @@ These are created on the desktop and are **never edited after they are final**. 
 
 ## 4. IDs: how we avoid primary-key duplication
 
-### 4.1 Rule
+> **Decision (2026-12-10):** Snowflake-style 64-bit integer IDs, in a **JavaScript-safe 53-bit layout**. Not UUID or ULID.
 
-**Every synced row is identified everywhere by a UUID created where the row was born.** Integer IDs never leave the system that created them. The sync API never accepts or returns auto-increment IDs.
+### 4.1 Why Snowflake fits this product
 
-- **Desktop:** synced tables use a UUID primary key from day one, via Laravel's `HasUuids` trait. In current Laravel this generates **UUIDv7**, which is time-ordered, so B-tree inserts stay fast.
-- **Down-only data on the desktop:** the local primary key **is** the cloud's UUID. There is no separate local ID to map.
-- **Local-only tables** (outbox, sessions, jobs) may keep auto-increment IDs, since those values never leave the device.
+| | UUIDv7 / ULID | Snowflake (this design) |
+|---|---|---|
+| Size | 16 bytes as binary, 36 bytes as `CHAR(36)` | **8 bytes (`BIGINT`)** |
+| Same type as existing cloud keys | No: needs a second column and a UUID→ID resolver | **Yes: cloud `id` columns are already `BIGINT`** |
+| Index locality | Good: both are time-ordered, so no random page splits (unlike UUIDv4) | Good: time-ordered |
+| Generated offline without coordination | Yes, fully random part | Yes, **once the device has a node ID** (given at registration, which already needs the cloud) |
+| Clock dependence | Low | **Must be handled** (§4.4) |
+| Safe as a JSON number in React | n/a (string) | **Only if ≤ 2^53**, hence the layout below |
 
-Two devices can never produce the same UUIDv7 in practice: it contains a millisecond timestamp plus 74 random bits.
+To be fair to UUIDv7 and ULID: being time-ordered, they don't fragment indexes the way UUIDv4 does. Their real costs are size (2–4.5× a `BIGINT`, repeated in every secondary index and foreign key) and not matching the cloud's existing `BIGINT` keys. That second point is what makes Snowflake the better choice here: **cloud foreign keys keep their type, and there's no second ID column or resolver.**
 
-### 4.2 Migrating cloud tables that use auto-increment IDs
+### 4.2 Bit layout (53 bits, JavaScript-safe)
 
-The cloud app keeps working unchanged. We **add** a UUID alongside the integer key; we do not replace the key.
+Standard Snowflake uses 63 bits, which exceeds JavaScript's `Number.MAX_SAFE_INTEGER` (2^53 − 1). Large IDs would be **silently corrupted** in Inertia props, JSON and React state. The existing cloud React app passes IDs as numbers, so we use a 53-bit layout instead:
 
-**Step 1: Add the column (no downtime).**
-For each synced cloud table (`orders`, `order_items`, `payments`, `products`, `customers`, `stock_movements`, …):
 ```text
-uuid  CHAR(36)  NULL  (ascii, binary collation)
+ 52                          22 21               7 6      0
+┌──────────────────────────────┬──────────────────┬────────┐
+│ seconds since epoch (31 bit) │  node ID (15 bit)│ seq (7)│
+└──────────────────────────────┴──────────────────┴────────┘
+epoch = 2026-01-01T00:00:00Z
 ```
-Add a unique index. With MySQL 8 online DDL this is usually a non-blocking `ALGORITHM=INPLACE` change; check on a production-size copy first, since large tables may need `pt-online-schema-change` or `gh-ost`.
 
-**Step 2: Fill new rows.**
-In each cloud model, set `uuid` on `creating` (for example `HasUuids` with `uniqueIds()` returning `['uuid']`, which keeps `id` as the real primary key). Deploy this **before** backfilling so no new row is missed.
+| Part | Bits | Range | Notes |
+|---|---|---|---|
+| Timestamp | 31 | ~68 years (until ~2094) | Seconds, not milliseconds, to stay under 2^53. |
+| Node ID | 15 | 32,768 nodes | One per device, for the lifetime of the product. Node IDs are **never reused**. `0–255` reserved for the cloud. |
+| Sequence | 7 | 128 IDs per second per node | Plenty for a till. If exhausted, the generator moves to the next logical second instead of waiting (§4.4). |
 
-**Step 3: Backfill old rows** with a chunked, resumable artisan command (by `id` ranges, small batches, throttled). Only rows the desktop needs must be backfilled urgently (master data); historical orders can follow.
+- Example (synthetic): node `1042`, 2026-12-10 09:00:00 UTC, seq 5 → `(29667600 << 22) | (1042 << 7) | 5` = `124434933483781`.
+- IDs are roughly time-ordered across devices (to the second) and strictly increasing per node.
+- **Capacity check needed:** 32,768 lifetime devices across all tenants. If we expect more (counting reinstalls), take bits from the timestamp or sequence and rerun the numbers before implementing. See §15.
 
-**Step 4: Make it `NOT NULL`** once the backfill is verified (`count(*) where uuid is null = 0`).
+### 4.3 Where IDs come from
 
-**Step 5: Foreign keys stay integers inside the cloud.** When a desktop order arrives with `customer_uuid`, the cloud looks up the integer `customers.id` and stores that in `orders.customer_id`. The sync payload only ever carries UUIDs. Build a small "UUID → ID resolver" that batches lookups per request (one `WHERE uuid IN (...)` per table), not one query per row.
-
-**Step 6: Expose UUIDs in all sync resources.** `id` (integer) is never serialized to the desktop.
-
-Changing the cloud's primary keys to UUIDs is **not** recommended: it touches every foreign key and query in a large app, for no sync benefit.
-
-**MongoDB:** documents that sync get a `uuid` string field with a unique index (keep `_id` as is). Same rule: the API speaks UUIDs only.
-
-### 4.3 Why not the alternatives
-
-| Option | Problem |
+| Data | ID source |
 |---|---|
-| Per-device ID ranges (device 1 uses 1–1M, …) | Runs out, needs central allocation, breaks with reinstalls. |
-| Composite key (`device_id`, `local_id`) | Every FK in the cloud becomes two columns. |
-| Let the cloud assign the ID, desktop waits | Puts the network in the checkout path. |
+| **Down-only master data** (products, prices, taxes, staff, settings) | The cloud's **existing** `id` (today's auto-increment values). The desktop stores it as its local primary key. **No cloud change needed** for these tables. |
+| **Up / both-way data** (orders, lines, payments, refunds, stock movements, cash sessions, customers, audit) | **Snowflake**, generated where the row is born: on the device offline, or in the cloud for web/cloud-created rows. |
+| **Local-only tables** (outbox, jobs, cache, sessions) | Plain auto-increment. These values never leave the device. |
 
----
+The sync API carries these IDs as JSON numbers. They are always ≤ 2^53, so JavaScript handles them correctly.
+
+### 4.4 Generator rules
+
+**Desktop**
+- Node ID comes from device registration (§8.1). It's stored locally with the device identity.
+- **Several PHP processes generate IDs** (web server, queue worker, scheduler). PHP has no shared memory, so generator state lives in a SQLite row `id_generator(node_id, last_second, last_seq)`. It is updated inside the same write transaction as the insert. SQLite's single writer makes this race-free.
+- To keep it cheap, an aggregate **reserves a block** of IDs in one update (an order with 20 lines takes 25 IDs at once).
+- **Logical clock:** `second = max(now, last_second)`. If the device clock goes backwards (NTP fix, user change), IDs keep increasing from `last_second`. Uniqueness never depends on the clock being right. If the sequence is exhausted, `second = last_second + 1` (borrow ahead).
+- A large backwards jump (e.g. more than 1 minute) is logged and reported in the heartbeat as a tamper signal (§10).
+- **Hub mode:** each till keeps its own node ID, even when its rows are written on the hub (one `id_generator` row per node).
+
+**Cloud**
+- The cloud runs many PHP-FPM processes and queue workers. Options: an atomic counter per `(node, second)` in Redis (`INCR` with a short TTL), or each process leasing a node ID from the reserved range at boot. **Pick one with the cloud team.**
+- Implementation in Laravel: a small `HasSnowflakeIds` trait built on `HasUniqueIds` (`$incrementing = false`, `$keyType = 'int'`, `newUniqueId()` calls the generator). Shared package code, used by both apps. No external package needed.
+
+### 4.5 Migrating cloud tables that use auto-increment IDs
+
+Only tables that **receive rows from devices** change. Down-only tables keep auto-increment untouched.
+
+**Why we can't just insert desktop IDs into an auto-increment column:** MySQL moves the `AUTO_INCREMENT` counter past any larger value inserted explicitly. After one desktop order with ID `124,…,005` arrives, the cloud's next auto ID becomes `124,…,006`, which is a valid Snowflake another device may generate. **That is a real collision risk.** So those tables must stop using `AUTO_INCREMENT`.
+
+**Steps per table** (`orders`, `order_items`, `payments`, `refunds`, `stock_movements`, `cash_sessions`, `customers`, …):
+
+1. **Audit foreign-key column types.** Every column pointing at these tables must be `BIGINT`. Snowflakes today are already about 1.2×10^14, which overflows `INT`/`UNSIGNED INT` (max ~4.3×10^9). Older Laravel migrations often used `integer()` / `unsignedInteger()`. **Widen them first.** This also applies in MongoDB documents and in any other service or report that stores these IDs.
+2. **Audit every insert path** into the table: Eloquent creates, `DB::table()->insert()`, imports, other services, seeders, triggers, stored procedures. Each must get its ID from the generator. Removing `AUTO_INCREMENT` makes a forgotten path **fail loudly** (`Field 'id' doesn't have a default value`) instead of silently colliding. That's the safety net, but find them first.
+3. **Audit the cloud frontend and APIs** for code assuming IDs are small or sequential: for example `id > lastId` pagination (still fine: IDs increase over time), `INT` casts in PHP or SQL, IDs in spreadsheets or exports (Excel rounds numbers above 15 digits), and third-party integrations.
+4. **Deploy the generator** in cloud models for these tables (`HasSnowflakeIds`), with a feature flag.
+5. **Remove `AUTO_INCREMENT`:** `ALTER TABLE orders MODIFY id BIGINT UNSIGNED NOT NULL`. On large tables this rebuilds the table, so use `gh-ost` or `pt-online-schema-change`, and test on a production-size copy.
+6. **Existing rows keep their old small IDs.** No collision is possible: the smallest Snowflake from the 2026 epoch is far above any existing auto-increment value. Assert this at deploy time (`MAX(id)` < the first Snowflake issued).
+
+**Fallback if the audit shows a table is too risky to change:** keep its auto-increment `id`, add `sync_id BIGINT UNSIGNED UNIQUE` (a Snowflake), and have the sync API use `sync_id` for that table. This brings back the resolver for that one table only.
+
+### 4.6 Things Snowflake IDs reveal
+
+An ID shows when it was created and which device made it. In public URLs (online ordering, receipts with links), that leaks rough order volume and timing. Use the human-readable number (§6) or a separate random token in public URLs. Never use the raw ID.
 
 ## 5. User switches between offline desktop and cloud web
 
@@ -177,7 +213,7 @@ Changing the cloud's primary keys to UUIDs is **not** recommended: it touches ev
 | 12:00 | Online again | Push the new orders; pull again. |
 
 **What does not conflict, and why:**
-- Desktop orders and web orders are **different records** with different UUIDs and different number series. Both simply exist.
+- Desktop orders and web orders are **different records** with different Snowflake IDs (different node IDs) and different number series. Both simply exist.
 - Stock is a sum of movements from both sides. Order of arrival does not matter (§7.3).
 - The price change is master data: the cloud wins and the desktop just applies it. Orders already rung keep their snapshot price.
 
@@ -197,7 +233,7 @@ To keep even forced cases mergeable, order lines are **append-only**: removing a
 
 ## 6. Human-readable order and invoice numbers
 
-UUIDs are the identity. Customers and tax receipts need short, sequential numbers. Rule: **each device has its own series**, so devices never compete for the next number.
+Snowflake IDs are the identity. Customers and tax receipts need short, sequential numbers. Rule: **each device has its own series**, so devices never compete for the next number.
 
 ### 6.1 Format
 
@@ -211,7 +247,7 @@ B01-T02-000123
 - The cloud web app is just another "device" with its own code (`B01-WEB-000045`).
 - Different document types get separate series if required (`INV`, `RFD`, `ORD`).
 - **Reinstall or replacement:** a new install always registers as a **new device code**, never continuing the old series. This avoids restarting at 1 and duplicating numbers.
-- **Cloud check:** the cloud keeps a unique index on (`device_id`, `document_type`, `sequence`). If it ever receives a duplicate number with a different UUID, it accepts the record, flags it, and alerts. This catches cloned devices (§13).
+- **Cloud check:** the cloud keeps a unique index on (`device_id`, `document_type`, `sequence`). If it ever receives a duplicate number with a different ID, it accepts the record, flags it, and alerts. This catches cloned devices (§13).
 
 ### 6.2 Tax e-invoicing (needs compliance review)
 
@@ -235,7 +271,7 @@ This has a big impact on the desktop (signing keys on the device, the hash chain
 
 ### 7.2 Already-rung sales are never repriced
 
-Each order line stores a snapshot: `product_uuid`, `name`, `unit_price`, `tax_rate`, `tax_amount`, `discount`, `price_list_version`. The cloud stores **exactly what the desktop sent** and never recalculates. Money is stored as integers in minor units (halalas), handled with `brick/money`.
+Each order line stores a snapshot: `product_id`, `name`, `unit_price`, `tax_rate`, `tax_amount`, `discount`, `price_list_version`. The cloud stores **exactly what the desktop sent** and never recalculates. Money is stored as integers in minor units (halalas), handled with `brick/money`.
 
 The cloud also checks each line: was `unit_price` the price valid at `occurred_at`? If not, it adds a **price variance** flag for the report. It never changes the order. This shows how many sales a late sync affected.
 
@@ -245,12 +281,12 @@ One table on both sides: `stock_movements`.
 
 | Column | Example (synthetic) |
 |---|---|
-| `uuid` | `0193b7c2-…` |
-| `branch_uuid`, `product_uuid` | |
+| `id` | `124434933483781` (Snowflake) |
+| `branch_id`, `product_id` | |
 | `quantity_delta` | `-2`, `+50` |
 | `type` | `sale`, `refund`, `purchase`, `purchase_return`, `transfer_in`, `transfer_out`, `wastage`, `adjustment`, `stocktake` |
-| `source_type`, `source_uuid` | `order` + order UUID, `purchase` + purchase UUID |
-| `occurred_at` (UTC), `device_uuid`, `channel` | |
+| `source_type`, `source_id` | `order` + order ID, `purchase` + purchase ID |
+| `occurred_at` (UTC), `device_id`, `channel` | |
 
 - **On hand = sum of movements.** Each side keeps a cached `stock_levels` projection, recomputed from movements and never synced.
 - **Purchases and purchase returns** are recorded in the cloud and arrive as `+`/`−` movements in the pull. The desktop just inserts them. Order doesn't matter: addition is commutative.
@@ -266,8 +302,8 @@ One table on both sides: `stock_movements`.
 
 ### 7.5 Refunds of sales made elsewhere
 
-A refund references the original order UUID. If the original was made on another till or the web, the desktop needs its copy:
-- **Online:** fetch it on demand (`GET /orders/{uuid}`).
+A refund references the original order ID. If the original was made on another till or the web, the desktop needs its copy:
+- **Online:** fetch it on demand (`GET /orders/{id}`).
 - **Offline:** allow it only if the branch-orders pull (§8.3) already brought it down. Otherwise allow a "refund without receipt" with a manager PIN and a reason, logged.
 
 ---
@@ -282,14 +318,16 @@ All endpoints are on the **cloud**, under a versioned prefix, authenticated with
 A staff member logs in on first run, picks the branch, and the cloud returns:
 ```json
 {
-  "device_uuid": "0193b7c2-0000-7000-8000-000000000001",
+  "device_id": 501,
+  "node_id": 1042,
   "device_code": "T02",
-  "branch_uuid": "0193b7c2-0000-7000-8000-0000000000b1",
+  "branch_id": 12,
   "branch_code": "B01",
   "token": "<sanctum token, shown once>",
   "min_app_version": "1.4.0"
 }
 ```
+- `node_id` is the device's Snowflake node (§4.2). It is allocated once and never reused, even after the device is retired.
 - The token is a **Sanctum personal access token owned by the device**, with abilities like `sync:push` and `sync:pull`. It can be revoked from the cloud admin.
 - It is stored encrypted with Electron `safeStorage` (OS keychain), not in `.env` or plain SQLite.
 
@@ -300,7 +338,7 @@ A staff member logs in on first run, picks the branch, and the cloud returns:
 | Column | Purpose |
 |---|---|
 | `id` | Local auto-increment, used for ordering only. |
-| `aggregate_type`, `aggregate_uuid` | e.g. `order`, `0193…`. |
+| `aggregate_type`, `aggregate_id` | e.g. `order`, `124434933483781`. |
 | `payload` | JSON snapshot of the whole aggregate at commit time. |
 | `schema_version` | Payload format version. |
 | `status` | `pending`, `sending`, `done`, `failed`. |
@@ -312,15 +350,15 @@ The **aggregate** is the unit of sync: one order envelope contains the header, l
 `POST /api/sync/v1/push`
 ```json
 {
-  "batch_uuid": "0193b7c2-0000-7000-8000-00000000ba01",
-  "device_uuid": "0193b7c2-0000-7000-8000-000000000001",
+  "batch_id": 124434933483846,
+  "device_id": 501,
   "app_version": "1.4.2",
   "sent_at_device": "2026-12-10T09:15:00Z",
   "items": [
     {
       "outbox_id": 4512,
       "type": "order",
-      "uuid": "0193b7c2-0000-7000-8000-0000000000a1",
+      "id": 124434933483781,
       "schema_version": 1,
       "hash": "sha256:…",
       "occurred_at_device": "2026-12-10T08:41:12Z",
@@ -337,16 +375,16 @@ Response, **one result per item**:
   "results": [
     { "outbox_id": 4512, "status": "accepted" },
     { "outbox_id": 4513, "status": "duplicate" },
-    { "outbox_id": 4514, "status": "rejected", "code": "validation", "message": "unknown product_uuid" },
+    { "outbox_id": 4514, "status": "rejected", "code": "validation", "message": "unknown product_id" },
     { "outbox_id": 4515, "status": "retry", "code": "dependency_missing" }
   ]
 }
 ```
 
 **Idempotency**
-- The aggregate UUID is unique in the cloud. If it already exists **with the same hash**, the response is `duplicate`, which the desktop treats as success.
-- **Same UUID with a different hash** should never happen, since aggregates are immutable. If it does, the cloud stores the new version as a conflict record for review and returns `duplicate` so the outbox doesn't loop.
-- The cloud records `(device_uuid, batch_uuid)` so a replayed request is cheap.
+- The aggregate ID is the cloud primary key, so it is unique. If it already exists **with the same hash**, the response is `duplicate`, which the desktop treats as success.
+- **Same ID with a different hash** should never happen, since aggregates are immutable. If it does, the cloud stores the new version as a conflict record for review and returns `duplicate` so the outbox doesn't loop.
+- The cloud records `(device_id, batch_id)` so a replayed request is cheap.
 
 **Ordering and dependencies**
 - Push in outbox order (oldest first).
@@ -360,7 +398,7 @@ The cloud writes a row to **`sync_changes`** in the same transaction as every ch
 |---|---|
 | `id` | BIGINT auto-increment: the cursor. |
 | `tenant_id`, `branch_id` (nullable = all branches) | Scope. |
-| `entity`, `entity_uuid` | What changed. |
+| `entity`, `entity_id` | What changed. |
 | `op` | `upsert` or `delete`. |
 | `changed_at` | Info only. |
 
@@ -370,10 +408,10 @@ Write it from model observers or, better, from the shared Action classes. Raw SQ
 ```json
 {
   "changes": [
-    { "entity": "product", "op": "upsert", "uuid": "0193…", "data": { "name": "Test Burger", "barcode": "0000000000017" } },
-    { "entity": "price", "op": "upsert", "uuid": "0193…", "data": { "product_uuid": "0193…", "amount_minor": 1500, "effective_from": "2026-12-11T00:00:00Z" } },
-    { "entity": "stock_movement", "op": "upsert", "uuid": "0193…", "data": { "type": "purchase", "quantity_delta": 50 } },
-    { "entity": "product", "op": "delete", "uuid": "0193…" }
+    { "entity": "product", "op": "upsert", "id": 7340, "data": { "name": "Test Burger", "barcode": "0000000000017" } },
+    { "entity": "price", "op": "upsert", "id": 88112, "data": { "product_id": 7340, "amount_minor": 1500, "effective_from": "2026-12-11T00:00:00Z" } },
+    { "entity": "stock_movement", "op": "upsert", "id": 124434681693057, "data": { "type": "purchase", "quantity_delta": 50 } },
+    { "entity": "product", "op": "delete", "id": 7311 }
   ],
   "next_cursor": "<opaque>",
   "has_more": true
@@ -413,7 +451,7 @@ Write it from model observers or, better, from the shared Action classes. Raw SQ
 
 - Path version: `/api/sync/v1`. A breaking change means `/v2`; `/v1` stays alive for an agreed period (e.g. 90 days).
 - Each payload carries `schema_version`. The cloud upgrades older payloads to the current shape before saving (an "upcaster" per version).
-- Headers `X-App-Version` and `X-Device-UUID` go on every call. Each response carries `min_app_version` and an optional `update_deadline`.
+- Headers `X-App-Version` and `X-Device-Id` go on every call. Each response carries `min_app_version` and an optional `update_deadline`.
 - **Desktop schema migrations:** back up the SQLite file before every migration. Never run a migration that drops or rewrites outbox rows. Push the outbox **before** auto-update installs, when online.
 
 ---
@@ -480,7 +518,7 @@ Write it from model observers or, better, from the shared Action classes. Raw SQ
 
 - **The desktop never talks to MongoDB.** The sync API is the only interface, and the desktop doesn't know which database holds which data.
 - **Down:** if data the desktop needs lives in MongoDB (e.g. menu layouts, settings documents), the cloud exposes it through the same `/pull` endpoint as normal entities. Its changes must also write `sync_changes` rows. If MongoDB is written by code paths that skip the Laravel app, use MongoDB change streams to feed the change log.
-- **Up:** if the cloud stores some uploaded data in MongoDB (e.g. audit logs, KDS events), the push handler writes there. Make it idempotent with a unique index on `uuid`.
+- **Up:** if the cloud stores some uploaded data in MongoDB (e.g. audit logs, KDS events), the push handler writes there. Make it idempotent with a unique index on the Snowflake `id` (stored as `NumberLong`).
 - **Cross-database atomicity:** an order aggregate stored partly in MySQL and partly in MongoDB cannot be saved in one transaction. Make MySQL the source of truth for the aggregate, and write the MongoDB part afterwards from a queued job (a cloud-side outbox), retried until done.
 - **Need from you:** the list of collections involved in POS/KDS/reports (§15).
 
@@ -495,7 +533,7 @@ Write it from model observers or, better, from the shared Action classes. Raw SQ
 | 1 | **Partial batch failure** | Results are per item. Accepted items are done; failed items stay in the outbox. Aggregates are atomic on the server. |
 | 2 | **Large backlog** (days offline) | Batched, oldest first, time-budgeted, resumable. Show the backlog count to staff. Alert the cloud when a device hasn't synced in N hours. |
 | 3 | **Poison record** blocks sync | Mark `failed`, continue with others, show in "Sync problems" screen and cloud dashboard. Allow support to replay it after a fix. |
-| 4 | **Duplicate upload** (retry, crash, double click) | Unique aggregate UUID + hash → `duplicate` = success. |
+| 4 | **Duplicate upload** (retry, crash, double click) | Unique aggregate ID + hash → `duplicate` = success. |
 | 5 | **Same open order edited on two sides** | Single owner, transfer ownership, force-take with conflict records (§5.2). |
 | 6 | **Price changed while offline** | Accepted. Line snapshot keeps what was charged; cloud flags price variance. Use `effective_from` for planned changes. |
 | 7 | **Product archived in cloud while still sold offline** | The order is still accepted (it's a fact that happened). Archived products are never hard-deleted. |
@@ -503,7 +541,7 @@ Write it from model observers or, better, from the shared Action classes. Raw SQ
 | 9 | **Negative stock** after merging | Allowed. Report and investigate; never block a sale. |
 | 10 | **Device lost, stolen or wiped with unsynced sales** | Those sales are lost. Mitigate: sync after every sale when online, show unsynced count/age prominently, warn above a threshold, optional periodic encrypted local backup. Revoke the token remotely. |
 | 11 | **Reinstall / new machine** | Always registers a new device code and number series. Never reuse old codes. Old device marked retired once its outbox is empty, or forced. |
-| 12 | **Cloned device** (SQLite file copied to a second PC) | Same device UUID on two machines would fork the number series and hash chain. Detect: device fingerprint in the heartbeat, number sequences going backwards or duplicated per device. Block one device and alert. |
+| 12 | **Cloned device** (SQLite file copied to a second PC) | Same device and node ID on two machines would generate **colliding Snowflake IDs** and fork the number series and hash chain. Detect: device fingerprint in the heartbeat, number sequences going backwards or duplicated per device. Block one device and alert. |
 | 13 | **Clock tampering** | Device vs server time recorded, offset warnings, sequence over clock for ordering (§10). |
 | 14 | **Schema change between versions** | `schema_version` on every payload, upcasters on the cloud, `/v1` kept alive, backup before local migration, outbox drained before auto-update when online. |
 | 15 | **Old app versions in the field** | `min_app_version` + `update_deadline`; heartbeat reports versions so support knows who to contact. |
@@ -520,16 +558,21 @@ Write it from model observers or, better, from the shared Action classes. Raw SQ
 | 26 | **Hub machine failure** | Phase 2 "till fallback mode" (§9). Until then, document a manual switch to another machine. |
 | 27 | **Concurrent sync runs** (scheduler + button) | Single lock; the button joins the running sync instead of starting another. |
 | 28 | **Outbox growth** | Delete or archive `done` rows after N days. Keep business records, which are needed for local reports and refunds. |
+| 29 | **Snowflake IDs above 2^53 corrupted in JavaScript** | The 53-bit layout keeps every ID ≤ 2^53 − 1. Add a test asserting the maximum possible ID is a safe integer. |
+| 30 | **Device clock goes backwards → duplicate IDs** | Logical clock `max(now, last_second)`, persisted in SQLite; IDs never depend on the clock being correct (§4.4). |
+| 31 | **Cloud `INT` foreign keys overflow** with Snowflake values | Audit and widen to `BIGINT` before switching (§4.5 step 1). |
+| 32 | **Forgotten cloud insert path** after removing `AUTO_INCREMENT` | Insert fails loudly; find paths by audit first, roll out per table behind a flag (§4.5). |
+| 33 | **Node IDs run out** | Never reuse; monitor allocation; revisit bit split if growth demands (§15 q9). |
 
 ---
 
 ## 14. Work needed on the cloud side (not in this repo)
 
-1. Add `uuid` columns + backfill for synced tables (§4.2), plus `uuid` fields in MongoDB documents.
+1. Snowflake migration for tables that receive device rows (§4.5): widen FK columns to `BIGINT`, audit insert paths, add the generator, drop `AUTO_INCREMENT`. Same for related MongoDB fields.
 2. Install Sanctum, plus a `devices` table and admin screens (register, list, revoke, retire, last seen, version).
 3. `sync_changes` change log, written by shared Actions/observers.
 4. `/api/sync/v1/*` endpoints: register, push, pull, snapshot, heartbeat, order lookup.
-5. Push ingestion with UUID → ID resolver, aggregate transactions, idempotency, conflict records table and review screen.
+5. Push ingestion with aggregate transactions, idempotency, conflict records table and review screen.
 6. Number series per device (cloud web is its own series).
 7. Ownership fields on open orders + read-only UI for non-owned orders.
 8. Monitoring: devices not synced in N hours, failed items, clock offsets, price variances, duplicate numbers.
@@ -546,6 +589,9 @@ Write it from model observers or, better, from the shared Action classes. Raw SQ
 6. **Maximum offline time** the business accepts (it affects ZATCA and risk #8/#10).
 7. **Hub:** is multi-till per shop needed in the first release, or can v1 be single-device?
 8. **Branch orders down:** should the desktop show other channels' orders in its reports?
+9. **Device capacity:** how many devices (including reinstalls and replacements) do we expect over the product's life? The 53-bit layout allows 32,768 node IDs (§4.2).
+10. **Cloud ID generator:** does the cloud have Redis in production (for the per-second counter), or should cloud processes lease node IDs (§4.4)?
+11. **Integrations:** which external systems, exports or reports store or compare order/customer IDs and may assume `INT` or small numbers (§4.5 step 3)?
 
 ---
 
@@ -553,9 +599,9 @@ Write it from model observers or, better, from the shared Action classes. Raw SQ
 
 Each step is small and tested with synthetic data only.
 
-1. Desktop: base `HasUuids` convention, `sync_outbox`, `number_series`, `sync_state` (cursor, device identity) migrations + tests.
+1. Desktop: `HasSnowflakeIds` trait + generator (logical clock, block reservation, multi-process safe) with tests, `sync_outbox`, `number_series`, `sync_state` (cursor, device identity) migrations + tests.
 2. Desktop: `CompleteSale` Action writing order aggregate + stock movements + outbox + number in one transaction + tests.
-3. Cloud: `uuid` columns + backfill command + tests.
+3. Cloud: FK/insert-path audit, generator, `AUTO_INCREMENT` removal on device-written tables + tests.
 4. Cloud: device registration + Sanctum tokens.
 5. Cloud + desktop: push endpoint and client, idempotency, per-item results, retries, with feature tests and a fake HTTP cloud (`Http::fake`).
 6. Cloud: `sync_changes` + pull endpoint; desktop: pull client + cursor + apply.
