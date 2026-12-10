@@ -154,6 +154,7 @@ export default {
         target: ['AppImage', 'deb'],
         maintainer: appUrl,
         category: 'Utility',
+        syncDesktopName: true,
     },
     appImage: {
         artifactName: appName + '-${version}.${ext}',
@@ -161,6 +162,7 @@ export default {
     npmRebuild: false,
     extraMetadata: {
         name: fileName,
+        ...(fileName ? { desktopName: `${fileName}.desktop` } : {}),
         homepage: appUrl,
         version: appVersion,
         author: appAuthor,
